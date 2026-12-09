@@ -59,3 +59,21 @@ logs/
 
 # PyMuPDF cache (if any)
 mupdf_cache/
+# Runtime SQLite artifacts
+checkpoints.sqlite-shm
+checkpoints.sqlite-wal
+streamlit_checkpoints.sqlite
+streamlit_checkpoints.sqlite-shm
+streamlit_checkpoints.sqlite-wal
+
+# Demo build artifacts
+demo_build/
+ffmpeg_log.txt
+*.mp3
+test.mp3
+
+# Video (upload to YouTube/Drive, don't commit)
+settledxb_demo.mp4
+
+# Pitch deck PDF (regenerate from source; keep .pptx or .canva link if needed)
+SettleDXB_PitchDeck.pdf

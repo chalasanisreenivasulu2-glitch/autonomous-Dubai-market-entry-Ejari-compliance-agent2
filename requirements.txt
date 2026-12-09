@@ -13,3 +13,4 @@ tenacity>=8.2.0
 streamlit>=1.40.0
 requests>=2.32.0
 python-multipart>=0.0.12
+reportlab>=4.0.0
