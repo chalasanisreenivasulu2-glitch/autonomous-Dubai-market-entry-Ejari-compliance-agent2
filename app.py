@@ -1,7 +1,34 @@
+import os
+import uuid
 import streamlit as st
-import requests
+from dotenv import load_dotenv
 
-API_BASE_URL = "http://127.0.0.1:8000"
+load_dotenv()
+
+# ---------------------------------------------------------------------------
+# Streamlit Cloud secrets bridge — safe even when no secrets.toml exists
+# ---------------------------------------------------------------------------
+def _bridge_streamlit_secrets():
+    for key in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "STREAMLIT_CLOUD"):
+        if os.getenv(key):
+            continue
+        try:
+            value = st.secrets.get(key)
+        except Exception:
+            value = None
+        if value:
+            os.environ[key] = str(value)
+
+_bridge_streamlit_secrets()
+
+# ---------------------------------------------------------------------------
+# Imports after secrets bridge so _get_llm() can read the API key
+# ---------------------------------------------------------------------------
+from src.state import CompanyProfile
+from src.graph import build_dubai_launch_graph
+from src.report_generator import generate_compliance_packet_pdf
+from langgraph.types import Command
+
 
 st.set_page_config(
     page_title="SettleDXB | Autonomous Dubai Market-Entry & Ejari Agent",
@@ -9,60 +36,54 @@ st.set_page_config(
     layout="wide",
 )
 
-# ---------------------------------------------------------------------------
-# Session State Initialization
-# ---------------------------------------------------------------------------
 if "agent_response" not in st.session_state:
     st.session_state.agent_response = None
+if "launch_graph" not in st.session_state:
+    st.session_state.launch_graph = build_dubai_launch_graph(
+        db_path="streamlit_checkpoints.sqlite"
+    )
+if "thread_config" not in st.session_state:
+    st.session_state.thread_config = None
+
+
+# ---------------------------------------------------------------------------
+# Serializer — LangGraph state dict → JSON-safe dict for the UI
+# ---------------------------------------------------------------------------
+def _serialize(thread_id: str, state_dict: dict) -> dict:
+    is_paused = "__interrupt__" in state_dict
+    interrupt_payload = state_dict["__interrupt__"][0].value if is_paused else None
+    selected_jur = state_dict.get("selected_jurisdiction")
+    audit_res = state_dict.get("audit_result")
+
+    return {
+        "thread_id": thread_id,
+        "status": "AWAITING_HUMAN_APPROVAL" if is_paused else "COMPLETED",
+        "current_stage": state_dict.get("current_stage"),
+        "human_approved": state_dict.get("human_approved", False),
+        "selected_jurisdiction": selected_jur.model_dump() if selected_jur else None,
+        "recommended_jurisdictions": [
+            j.model_dump() for j in state_dict.get("recommended_jurisdictions", [])
+        ],
+        "lease_findings": [f.model_dump() for f in state_dict.get("lease_findings", [])],
+        "ejari_audit": audit_res.model_dump() if audit_res else None,
+        "draft_counter_offer_email": state_dict.get("draft_counter_offer_email"),
+        "interrupt_payload": interrupt_payload,
+        "execution_trace": state_dict.get("messages", []),
+    }
+
 
 # ---------------------------------------------------------------------------
 # Header
 # ---------------------------------------------------------------------------
 st.title("🇦🇪 SettleDXB: Autonomous Dubai Market-Entry & Ejari Compliance Agent")
 st.caption(
-    "Dubai Chamber Create AI Agents Championship Prototype • PyMuPDF Bilingual Document Ingestion, "
-    "RERA Decree 43 Math, Arabic–English Legal Parity & Human-in-the-Loop Governance"
+    "Dubai Chamber Create AI Agents Championship · LangGraph · RERA Decree 43 · "
+    "Bilingual Arabic–English · Human-in-the-Loop Governance"
 )
 
-# ---------------------------------------------------------------------------
-# Top Panel: Real PDF Upload via PyMuPDF (fitz)
-# ---------------------------------------------------------------------------
-with st.expander("📤 Upload Actual PDF Documents (Draft Tenancy Contract & Trade Name Certificate)", expanded=False):
-    up_col1, up_col2, up_col3 = st.columns([1.2, 1.2, 0.8])
-    with up_col1:
-        lease_file = st.file_uploader("Upload Draft Commercial Lease (PDF)", type=["pdf"], key="lease_pdf_up")
-    with up_col2:
-        cert_file = st.file_uploader("Upload DET Trade Name Certificate (PDF)", type=["pdf"], key="cert_pdf_up")
-    with up_col3:
-        st.write("")
-        st.write("")
-        extract_clicked = st.button("🔍 Extract PDFs with PyMuPDF", use_container_width=True)
-
-    if extract_clicked and (lease_file or cert_file):
-        with st.spinner("Extracting bilingual text and structured fields via PyMuPDF..."):
-            try:
-                files = {}
-                if lease_file:
-                    files["lease_pdf"] = (lease_file.name, lease_file.getvalue(), "application/pdf")
-                if cert_file:
-                    files["trade_cert_pdf"] = (cert_file.name, cert_file.getvalue(), "application/pdf")
-                resp = requests.post(f"{API_BASE_URL}/api/v1/documents/extract", files=files, timeout=120)
-                resp.raise_for_status()
-                st.session_state.pdf_extracted = resp.json()
-                st.success(
-                    f"Extracted. Lease pages: {st.session_state.pdf_extracted.get('lease_page_count', 0)}, "
-                    f"Cert pages: {st.session_state.pdf_extracted.get('cert_page_count', 0)}."
-                )
-            except Exception as e:
-                st.error(f"PDF extraction failed: {e}")
-
-    extracted = st.session_state.get("pdf_extracted", {})
-    if extracted:
-        with st.expander("📑 Extracted Structured Fields", expanded=True):
-            st.json(extracted.get("extracted_fields", {}))
 
 # ---------------------------------------------------------------------------
-# Sidebar: Scenario Presets & SME Inputs
+# Sidebar
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("1. SME Expansion Scenario")
@@ -73,46 +94,43 @@ with st.sidebar:
             "Case 2: Remote AI SaaS Startup (IFZA Free Zone - No Ejari Needed)",
         ],
     )
-
     is_case_1 = preset.startswith("Case 1")
 
-    company_en = st.text_input(
-        "Company Name (English)",
-        value="Veloce Cognitive Systems LLC" if is_case_1 else "CloudPulse AI FZCO",
-    )
-    company_ar = st.text_input(
-        "Company Name (Arabic)",
-        value="فيلوس للأنظمة المعرفية ذ.م.م" if is_case_1 else "كلاود بالس للذكاء الاصطناعي",
-    )
-    origin_country = st.text_input("Parent Country", value="India" if is_case_1 else "United Kingdom")
-    activity = st.text_input(
-        "Business Activity",
-        value="Artificial Intelligence & Enterprise Software Development",
-    )
-    visa_count = st.number_input("Year-1 Visa Quota", min_value=0, max_value=50, value=12 if is_case_1 else 2)
+    company_en = st.text_input("Company Name (English)",
+        value="Veloce Cognitive Systems LLC" if is_case_1 else "CloudPulse AI FZCO")
+    company_ar = st.text_input("Company Name (Arabic)",
+        value="فيلوس للأنظمة المعرفية ذ.م.م" if is_case_1 else "كلاود بالس للذكاء الاصطناعي")
+    origin_country = st.text_input("Parent Country",
+        value="India" if is_case_1 else "United Kingdom")
+    activity = st.text_input("Business Activity",
+        value="Artificial Intelligence & Enterprise Software Development")
+    visa_count = st.number_input("Year-1 Visa Quota", min_value=0, max_value=50,
+        value=12 if is_case_1 else 2)
     needs_office = st.checkbox("Requires Dedicated Physical Office", value=is_case_1)
-    district = st.selectbox("Target District", ["Business Bay", "DIFC", "Dubai Internet City", "JLT"], index=0)
+    district = st.selectbox("Target District",
+        ["Business Bay", "DIFC", "Dubai Internet City", "JLT"], index=0)
 
     st.divider()
     st.header("2. Lease & Ejari Packet Inputs")
     current_rent = st.number_input("Current Annual Rent (AED)", value=200000.0, step=5000.0)
-    proposed_rent = st.number_input("Proposed Renewal Rent (AED)", value=240000.0 if is_case_1 else 200000.0, step=5000.0)
+    proposed_rent = st.number_input("Proposed Renewal Rent (AED)",
+        value=240000.0 if is_case_1 else 200000.0, step=5000.0)
     rera_benchmark = st.number_input("RERA Smart Index Average (AED)", value=230000.0, step=5000.0)
-    notice_days = st.number_input("Landlord Written Notice (Days)", value=60 if is_case_1 else 95, step=5)
+    notice_days = st.number_input("Landlord Written Notice (Days)",
+        value=60 if is_case_1 else 95, step=5)
 
     trade_cert_name = st.text_input("DET Trade Name Certificate", value=company_en)
-    lease_tenant_name = st.text_input(
-        "Tenant Name on Draft Lease",
-        value="Veloce Tech Systems Co." if is_case_1 else company_en,
-    )
+    lease_tenant_name = st.text_input("Tenant Name on Draft Lease",
+        value="Veloce Tech Systems Co." if is_case_1 else company_en)
     title_deed_owner = st.text_input("Title Deed Owner", value="Al Fajer Commercial Properties LLC")
     lease_landlord = st.text_input("Landlord Name on Lease", value="Al Fajer Commercial Properties LLC")
     makani = st.text_input("10-Digit Makani Geocode", value="2849104721")
 
+
 # ---------------------------------------------------------------------------
-# Main Workspace: Bilingual Contract Input & Execution Trigger
+# Main workspace
 # ---------------------------------------------------------------------------
-with st.expander("📄 Inspect / Edit Draft Bilingual Commercial Lease Clauses (English & Arabic)", expanded=True):
+with st.expander("📄 Inspect / Edit Draft Bilingual Commercial Lease Clauses", expanded=True):
     col_en, col_ar = st.columns(2)
     default_en = (
         "CLAUSE 4 (RENT): Annual renewal rent shall be AED 240,000 (up from AED 200,000), notified 60 days prior.\n"
@@ -129,44 +147,62 @@ with st.expander("📄 Inspect / Edit Draft Bilingual Commercial Lease Clauses (
     with col_ar:
         raw_lease_ar = st.text_area("Arabic Lease Text (Prevails in UAE Courts)", value=default_ar, height=150)
 
+
 if st.button("🚀 Run Autonomous Expansion & Ejari Audit Agent", type="primary", use_container_width=True):
-    payload = {
-        "proposed_name_en": company_en,
-        "proposed_name_ar": company_ar,
-        "business_activity": activity,
-        "origin_country": origin_country,
-        "visa_count": int(visa_count),
-        "needs_physical_office": needs_office,
-        "preferred_district": district,
-        "raw_lease_en": raw_lease_en,
-        "raw_lease_ar": raw_lease_ar,
-        "current_rent_aed": float(current_rent),
-        "proposed_rent_aed": float(proposed_rent),
-        "rera_benchmark_aed": float(rera_benchmark),
-        "notice_days_given": int(notice_days),
-        "is_renewal": True,
-        "trade_name_certificate": trade_cert_name,
-        "lease_tenant_name": lease_tenant_name,
-        "title_deed_owner": title_deed_owner,
-        "lease_landlord_name": lease_landlord,
-        "makani_number": makani,
-    }
     with st.spinner("Agent orchestrating jurisdiction rules, RERA math, bilingual NLP diffing, and Ejari checks..."):
         try:
-            resp = requests.post(f"{API_BASE_URL}/api/v1/launch/start", json=payload, timeout=120)
-            resp.raise_for_status()
-            st.session_state.agent_response = resp.json()
-        except Exception as e:
-            st.error(f"Backend error (is uvicorn running on port 8000?): {e}")
+            thread_id = f"streamlit-{uuid.uuid4().hex[:8]}"
+            config = {"configurable": {"thread_id": thread_id}}
+
+            profile = CompanyProfile(
+                proposed_name_en=company_en,
+                proposed_name_ar=company_ar,
+                business_activity=activity,
+                origin_country=origin_country,
+                visa_count=int(visa_count),
+                needs_physical_office=needs_office,
+                preferred_district=district,
+            )
+
+            initial_state = {
+                "messages": [],
+                "current_stage": "INTAKE",
+                "company_profile": profile,
+                "recommended_jurisdictions": [],
+                "selected_jurisdiction": None,
+                "raw_lease_en": raw_lease_en,
+                "raw_lease_ar": raw_lease_ar,
+                "current_rent_aed": float(current_rent),
+                "proposed_rent_aed": float(proposed_rent),
+                "rera_benchmark_aed": float(rera_benchmark),
+                "notice_days_given": int(notice_days),
+                "is_renewal": True,
+                "trade_name_certificate": trade_cert_name,
+                "lease_tenant_name": lease_tenant_name,
+                "title_deed_owner": title_deed_owner,
+                "lease_landlord_name": lease_landlord,
+                "makani_number": makani,
+                "lease_findings": [],
+                "audit_result": None,
+                "draft_counter_offer_email": None,
+                "human_approved": False,
+            }
+
+            paused = st.session_state.launch_graph.invoke(initial_state, config=config)
+            st.session_state.agent_response = _serialize(thread_id, paused)
+            st.session_state.thread_config = config
+        except Exception as exc:
+            st.error(f"Agent error: {exc}")
+            st.exception(exc)
+
 
 # ---------------------------------------------------------------------------
-# Render Agent Results & Human-in-the-Loop Gate
+# Render results
 # ---------------------------------------------------------------------------
 res = st.session_state.agent_response
 
 if res:
     st.divider()
-
     jur = res.get("selected_jurisdiction") or {}
     ejari = res.get("ejari_audit")
     findings = res.get("lease_findings", [])
@@ -176,37 +212,29 @@ if res:
     k2.metric("Est. Year-1 Setup Cost", f"AED {jur.get('estimated_year1_aed', 0):,.0f}")
     k3.metric("Lease / RERA Traps Flagged", len(findings))
     if ejari is not None:
-        k4.metric("Ejari Registration Status", "READY ✅" if ejari["is_ejari_ready"] else "BLOCKED ⛔")
+        k4.metric("Ejari Registration Status",
+                  "READY ✅" if ejari["is_ejari_ready"] else "BLOCKED ⛔")
     else:
         k4.metric("Ejari Registration Status", "NOT REQUIRED (Free Zone)")
 
-    with st.expander("🧭 Agent Reasoning & Graph Execution Trace", expanded=False):
-        for step in res.get("execution_trace", []):
-            st.markdown(f"- **{step.get('node', '').upper()}**: {step.get('content', '')}")
-
     left_col, right_col = st.columns([1, 1.3])
-
     with left_col:
         st.subheader("🏛️ Jurisdiction & Licensing Fit")
-        st.info(
-            f"**{jur.get('jurisdiction_code')}** | Activity: `{jur.get('activity_code')}`\n\n"
-            f"{jur.get('rationale')}"
-        )
-
+        st.info(f"**{jur.get('jurisdiction_code')}** | `{jur.get('activity_code')}`\n\n{jur.get('rationale')}")
         st.subheader("📑 Ejari Pre-Submission Gatekeeper")
         if ejari is None:
             st.success("Free Zone package selected — DLD Ejari registration is not required.")
         elif ejari["is_ejari_ready"]:
-            st.success(f"All entities & Makani geocode verified (Match Score: {ejari['entity_name_match_score']:.0%}).")
+            st.success(f"Verified (Match Score: {ejari['entity_name_match_score']:.0%}).")
         else:
-            st.error(f"Ejari Registration Blocked (Tenant Name Match: {ejari['entity_name_match_score']:.0%})")
+            st.error(f"Ejari Blocked (Match Score: {ejari['entity_name_match_score']:.0%})")
             for blocker in ejari.get("blocking_issues", []):
                 st.warning(f"**Blocker:** {blocker}")
 
     with right_col:
-        st.subheader("⚖️ Bilingual Lease & RERA Audit Findings")
+        st.subheader("⚖️ Bilingual Lease & RERA Findings")
         if not findings:
-            st.success("No RERA violations or Arabic–English discrepancies detected.")
+            st.success("No findings detected.")
         for item in findings:
             badge = "🔴" if item["severity"] == "CRITICAL" else "🟠"
             with st.container(border=True):
@@ -220,73 +248,56 @@ if res:
 
     st.divider()
     if res["status"] == "AWAITING_HUMAN_APPROVAL":
-        st.warning(
-            f"⏸️ **HUMAN-IN-THE-LOOP APPROVAL GATE (Thread `{res['thread_id']}`)** — "
-            "Execution paused before dispatching external counter-offer email or locking license filing."
-        )
+        st.warning(f"⏸️ **HUMAN-IN-THE-LOOP GATE (Thread `{res['thread_id']}`)**")
         edited_email = st.text_area(
-            "Review / Edit Drafted Counter-Offer Email to Landlord & Broker",
-            value=res.get("draft_counter_offer_email") or "No email required for Free Zone setup.",
+            "Review / Edit Counter-Offer Email",
+            value=res.get("draft_counter_offer_email") or "No email drafted.",
             height=180,
         )
         btn_approve, btn_reject = st.columns(2)
         with btn_approve:
             if st.button("✅ Approve & Dispatch Compliance Packet", type="primary", use_container_width=True):
-                with st.spinner("Resuming graph and generating compliance packet..."):
+                with st.spinner("Resuming graph and generating packet..."):
                     try:
-                        r = requests.post(
-                            f"{API_BASE_URL}/api/v1/launch/resume",
-                            json={"thread_id": res["thread_id"], "approved": True, "reviewer_notes": edited_email},
-                            timeout=120,
+                        final = st.session_state.launch_graph.invoke(
+                            Command(resume={"approved": True, "reviewer_notes": edited_email}),
+                            config=st.session_state.thread_config,
                         )
-                        r.raise_for_status()
-                        st.session_state.agent_response = r.json()
+                        st.session_state.agent_response = _serialize(res["thread_id"], final)
                         st.rerun()
-                    except requests.HTTPError as e:
-                        st.error(f"Resume failed (HTTP {e.response.status_code}): {e.response.text}")
-                    except Exception as e:
-                        st.error(f"Resume failed: {e}")
+                    except Exception as exc:
+                        st.error(f"Resume failed: {exc}")
+                        st.exception(exc)
         with btn_reject:
             if st.button("🛑 Reject & Escalate to Legal Counsel", use_container_width=True):
                 with st.spinner("Routing to human counsel..."):
                     try:
-                        r = requests.post(
-                            f"{API_BASE_URL}/api/v1/launch/resume",
-                            json={"thread_id": res["thread_id"], "approved": False},
-                            timeout=60,
+                        final = st.session_state.launch_graph.invoke(
+                            Command(resume={"approved": False}),
+                            config=st.session_state.thread_config,
                         )
-                        r.raise_for_status()
-                        st.session_state.agent_response = r.json()
+                        st.session_state.agent_response = _serialize(res["thread_id"], final)
                         st.rerun()
-                    except Exception as e:
-                        st.error(f"Reject failed: {e}")
+                    except Exception as exc:
+                        st.error(f"Reject failed: {exc}")
 
     elif res["status"] == "COMPLETED":
         if res.get("human_approved"):
-            st.success(
-                f"✅ **APPROVED & COMPLETED** (Thread `{res['thread_id']}`) — "
-                "Counter-offer and Ejari compliance packet locked."
-            )
+            st.success(f"✅ **APPROVED & COMPLETED** (Thread `{res['thread_id']}`)")
             try:
-                pdf_resp = requests.get(
-                    f"{API_BASE_URL}/api/v1/launch/{res['thread_id']}/report.pdf",
-                    timeout=30,
+                final_state = st.session_state.launch_graph.get_state(
+                    st.session_state.thread_config
+                ).values
+                pdf_bytes = generate_compliance_packet_pdf(res["thread_id"], final_state)
+                st.download_button(
+                    label="📥 Download Redlined Bilingual Lease & Ejari Certificate (PDF)",
+                    data=pdf_bytes,
+                    file_name=f"SettleDXB_Compliance_{res['thread_id']}.pdf",
+                    mime="application/pdf",
+                    type="primary",
+                    use_container_width=True,
                 )
-                if pdf_resp.status_code == 200:
-                    st.download_button(
-                        label="📥 Download Redlined Bilingual Lease & Ejari Certificate (PDF)",
-                        data=pdf_resp.content,
-                        file_name=f"Dubai_Ejari_Compliance_Packet_{res['thread_id']}.pdf",
-                        mime="application/pdf",
-                        type="primary",
-                        use_container_width=True,
-                    )
-                else:
-                    st.warning(f"Could not generate PDF report: {pdf_resp.text}")
-            except Exception as e:
-                st.error(f"PDF download error: {e}")
+            except Exception as exc:
+                st.warning(f"PDF generation failed: {exc}")
         else:
-            st.error(
-                f"🛑 **HALTED BY REVIEWER** (Thread `{res['thread_id']}`) — "
-                "Automated dispatch cancelled; escalated to human counsel."
-            )
+            st.error(f"🛑 **HALTED BY REVIEWER** (Thread `{res['thread_id']}`)")
