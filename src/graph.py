@@ -70,13 +70,7 @@ def build_dubai_launch_graph(checkpointer=None, db_path: str = "checkpoints.sqli
 
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
-    serde = JsonPlusSerializer(
-        allowed_msgpack_modules=[
-            ("src.state", "CompanyProfile"),
-            ("src.state", "JurisdictionOption"),
-            ("src.state", "LeaseClauseFinding"),
-            ("src.state", "ComplianceAuditResult"),
-        ]
-    )
+    serde = JsonPlusSerializer()     
+    
     _conn = sqlite3.connect(db_path, check_same_thread=False)
     return builder.compile(checkpointer=SqliteSaver(_conn, serde=serde))
